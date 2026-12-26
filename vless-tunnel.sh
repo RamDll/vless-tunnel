@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 #===============================================================================
-#  vless-tunnel — прозрачное проксирование ВСЕГО трафика Ubuntu через VLESS
+#  vless-tunnel — прозрачное проксирование ВСЕГО трафика Ubuntu через VLESS и Hysteria2
 #  (Xray-core): TCP + UDP/QUIC, HTTP-прокси и SOCKS5, автозапуск, GUI-кнопка.
 #-------------------------------------------------------------------------------
 #  Возможности:
-#    * при первом запуске спрашивает ссылку vless:// и настраивает всё с нуля;
+#    * при первом запуске спрашивает ссылку vless:// или hy2:// и настраивает всё с нуля;
 #    * при повторном запуске видит, что уже установлено, и предлагает вставить
 #      другую ссылку на сервер (пункт меню «Сменить сервер»);
 #    * после установки управление (вкл/выкл/смена сервера) выполняется БЕЗ
@@ -287,7 +287,7 @@ clear_rules_marker() { rm -f "$RULES_MARKER"; }
 marker_value() { awk -F= -v k="$1" '$1==k{print $2}' "$RULES_MARKER" 2>/dev/null; }
 
 #-------------------------------------------------------------------------------
-#  Python-бэкенд: разбор ссылки vless://, сборка config.json/state.json
+#  Python-бэкенд: разбор ссылки vless:// / hy2://, сборка config.json/state.json
 #-------------------------------------------------------------------------------
 py_backend() {
   VLESS_PRIVATE4="$PRIVATE_CIDRS_V4" VLESS_PRIVATE6="$PRIVATE_CIDRS_V6" python3 - "$@" <<'PYEOF'
@@ -338,12 +338,13 @@ def split_hostport(hp):
 def parse_link(link):
     raw = (link or "").strip().strip('"').strip("'")
     # если вместе со ссылкой вставили лишний текст (например, строку приглашения),
-    # берём последний «токен», который начинается с vless://
+    # берём последний «токен», который начинается с vless://, hy2:// или hysteria2://
+    scheme_re = re.compile(r"(?i)^(?:vless|hy2|hysteria2)://")
     toks = re.split(r"\s+", raw)
     url_safe = re.compile(r"^[A-Za-z0-9\-._~%!$&'()*+,;=:@/?\[\]#]+$")
     cands = []
     for i, t in enumerate(toks):
-        if not re.match(r"(?i)^vless://", t):
+        if not scheme_re.match(t):
             continue
         acc = t
         # ссылку могло разорвать переносом строки — склеиваем только URL-подобные хвосты
@@ -352,12 +353,12 @@ def parse_link(link):
                 break
             if not re.match(r"^[A-Za-z0-9]", toks[k]):   # продолжение ссылки, а не «==» / «---»
                 break
-            if re.match(r"(?i)^vless://", toks[k]):   # не приклеиваем вторую ссылку
+            if scheme_re.match(toks[k]):   # не приклеиваем вторую ссылку
                 break
             acc += toks[k]
         cands.append(acc)
     link = max(cands, key=len) if cands else raw
-    m = re.search(r"(?i)vless://", link)
+    m = re.search(r"(?i)(?:vless|hy2|hysteria2)://", link)
     if m and m.start() > 0:
         link = link[m.start():]
     link = "".join(link.split())
@@ -367,11 +368,15 @@ def parse_link(link):
         # пользователь вставил ссылку без схемы (uuid@host:port?...)
         if "@" in link:
             link = "vless://" + link
-    if not re.match(r"^vless://", link, re.I):
-        die("ожидается ссылка, начинающаяся с vless://")
-    if re.match(r"^vless://\s*$", link, re.I):
+    m = re.match(r"(?i)^(vless|hy2|hysteria2)://", link)
+    if not m:
+        die("ожидается ссылка, начинающаяся с vless:// или hy2://")
+    scheme = m.group(1).lower()
+    if scheme == "hysteria2":
+        scheme = "hy2"
+    body = link[m.end():]
+    if not body.strip():
         die("ссылка пустая")
-    body = link[len("vless://"):]
     frag = ""
     if "#" in body:
         body, frag = body.split("#", 1)
@@ -380,12 +385,15 @@ def parse_link(link):
     if "?" in body:
         body, qs = body.split("?", 1)
     if "@" not in body:
-        die("в ссылке нет части «UUID@хост:порт»")
+        die("в ссылке нет части «%s»" % (
+            "пароль@хост:порт" if scheme == "hy2" else "UUID@хост:порт"))
     userinfo, hostport = body.rsplit("@", 1)
-    uuid = urllib.parse.unquote(userinfo).strip()
+    userinfo = urllib.parse.unquote(userinfo).strip()
+    # у hy2:// после порта бывает слэш перед «?» (hy2://auth@host:443/?sni=...)
+    hostport = hostport.split("/", 1)[0]
     host, port_s = split_hostport(hostport)
-    if not uuid:
-        die("в ссылке не указан UUID")
+    if not userinfo:
+        die("в ссылке не указан пароль Hysteria2" if scheme == "hy2" else "в ссылке не указан UUID")
     if not host:
         die("в ссылке не указан адрес сервера")
     try:
@@ -397,6 +405,32 @@ def parse_link(link):
     q = {}
     for k, v in urllib.parse.parse_qsl(qs, keep_blank_values=True):
         q[k.strip().lower()] = v
+
+    if scheme == "hy2":
+        if (q.get("obfs") or "").strip():
+            die("Hysteria2 obfs не поддерживается")
+        alpn = [a for a in re.split(r"[,\s]+", q.get("alpn") or "h3") if a]
+        allow_insecure = (q.get("allowinsecure") or q.get("insecure") or "").strip().lower() in (
+            "1", "true", "yes", "on")
+        return {
+            "link": link,
+            "protocol": "hy2",
+            "name": frag,
+            "auth": userinfo,
+            "host": host,
+            "port": port,
+            "host_is_ip": is_ip(host),
+            "network": "hysteria2",
+            "security": "tls",
+            "encryption": "none",
+            "flow": "",
+            "sni": (q.get("sni") or "").strip(),
+            "alpn": alpn,
+            "fp": (q.get("fp") or "").strip() or "chrome",
+            "allow_insecure": allow_insecure,
+            "host_header": "",
+            "query": q,
+        }
 
     net = (q.get("type") or q.get("network") or "tcp").strip().lower()
     if net in ("h2", "http2"):
@@ -417,8 +451,9 @@ def parse_link(link):
     alpn = [a for a in re.split(r"[,\s]+", q.get("alpn", "")) if a]
     p = {
         "link": link,
+        "protocol": "vless",
         "name": frag,
-        "uuid": uuid,
+        "uuid": userinfo,
         "host": host,
         "port": port,
         "host_is_ip": is_ip(host),
@@ -462,6 +497,8 @@ def parse_link(link):
 def legacy_reasons(p):
     """Транспорты, удалённые из современных Xray — нужно ядро v1.8.24."""
     r = []
+    if p.get("protocol") == "hy2":
+        return r
     if p["network"] == "http":
         r.append("legacy HTTP/2 (type=http)")
     if p["network"] == "quic":
@@ -594,37 +631,68 @@ def effective_flow(p, o):
     return flow
 
 
+def build_hy2_stream(p, o):
+    """Hysteria2: TLS/ALPN h3 поверх QUIC, авторизация паролем из ссылки."""
+    ts = {"serverName": p["sni"] or p["host"]}
+    if p["fp"]:
+        ts["fingerprint"] = p["fp"]
+    ts["alpn"] = p["alpn"] or ["h3"]
+    if p["allow_insecure"]:
+        if o.get("cert_pin"):
+            ts["pinnedPeerCertSha256"] = o["cert_pin"]
+        else:
+            sys.stderr.write(
+                "предупреждение: в ссылке allowInsecure/insecure=1, но в новом Xray\n"
+                "этот параметр удалён. Не удалось получить отпечаток сертификата сервера —\n"
+                "если у сервера самоподписанный сертификат, соединение может не установиться.\n")
+    return {
+        "network": "hysteria",
+        "security": "tls",
+        "tlsSettings": ts,
+        "hysteriaSettings": {"version": 2, "auth": p["auth"]},
+        "finalmask": {"quicParams": {"congestion": "bbr"}},
+    }
+
+
 def build_config(p, o):
     server = p["host"]
-    stream = build_stream(p, o)
 
-    flow = effective_flow(p, o)
-    user = {"id": p["uuid"], "encryption": p["encryption"] or "none"}
-    if flow:
-        user["flow"] = flow
-    if o.get("core_family") == "legacy":
-        # Xray 1.8.24 (legacy-транспорты) понимает только старую схему vnext.
-        vless_settings = {"vnext": [{"address": server, "port": p["port"], "users": [user]}]}
-    else:
-        # В современных Xray (26.x) vnext удалён: параметры сервера — плоско в settings.
-        vless_settings = {
-            "address": server,
-            "port": p["port"],
-            "id": p["uuid"],
-            "encryption": p["encryption"] or "none",
+    if p.get("protocol") == "hy2":
+        proxy_out = {
+            "tag": "proxy",
+            "protocol": "hysteria",
+            "settings": {"address": server, "port": p["port"], "version": 2},
+            "streamSettings": build_hy2_stream(p, o),
         }
-        if flow:
-            vless_settings["flow"] = flow
-    proxy_out = {
-        "tag": "proxy",
-        "protocol": "vless",
-        "settings": vless_settings,
-        "streamSettings": stream,
-    }
-    if o["mux"] and not flow:
-        proxy_out["mux"] = {"enabled": True, "concurrency": 8}
     else:
-        proxy_out["mux"] = {"enabled": False}
+        stream = build_stream(p, o)
+        flow = effective_flow(p, o)
+        user = {"id": p["uuid"], "encryption": p["encryption"] or "none"}
+        if flow:
+            user["flow"] = flow
+        if o.get("core_family") == "legacy":
+            # Xray 1.8.24 (legacy-транспорты) понимает только старую схему vnext.
+            vless_settings = {"vnext": [{"address": server, "port": p["port"], "users": [user]}]}
+        else:
+            # В современных Xray (26.x) vnext удалён: параметры сервера — плоско в settings.
+            vless_settings = {
+                "address": server,
+                "port": p["port"],
+                "id": p["uuid"],
+                "encryption": p["encryption"] or "none",
+            }
+            if flow:
+                vless_settings["flow"] = flow
+        proxy_out = {
+            "tag": "proxy",
+            "protocol": "vless",
+            "settings": vless_settings,
+            "streamSettings": stream,
+        }
+        if o["mux"] and not flow:
+            proxy_out["mux"] = {"enabled": True, "concurrency": 8}
+        else:
+            proxy_out["mux"] = {"enabled": False}
 
     inbounds = [
         {
@@ -710,6 +778,7 @@ def build_state(p, o, core_version, core_family):
         "schema": 1,
         "installed_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "link": p["link"],
+        "protocol": p.get("protocol", "vless"),
         "name": p["name"],
         "server": p["host"],
         "server_port": p["port"],
@@ -775,13 +844,14 @@ def read_opts():
 def summary(p):
     fam = "legacy" if legacy_reasons(p) else "modern"
     lines = [
+        "PROTOCOL=%s" % p.get("protocol", "vless"),
         "NETWORK=%s" % p["network"],
         "SECURITY=%s" % p["security"],
         "SERVER=%s" % p["host"],
         "SERVER_PORT=%d" % p["port"],
         "SERVER_IS_IP=%s" % ("true" if p["host_is_ip"] else "false"),
         "NAME=%s" % p["name"].replace("\n", " "),
-        "SNI=%s" % (p["sni"] or p["host_header"]),
+        "SNI=%s" % (p["sni"] or p.get("host_header", "")),
         "FLOW=%s" % p["flow"],
         "CORE_FAMILY=%s" % fam,
         "LEGACY_REASON=%s" % ("+".join(legacy_reasons(p))),
@@ -1109,11 +1179,12 @@ validate_config() {
 link_summary() {
   local link="$1" out
   if ! out=$(py_backend parse "$link"); then return 1; fi
-  SUM_NETWORK=""; SUM_SECURITY=""; SUM_SERVER=""; SUM_PORT=""
+  SUM_PROTOCOL=""; SUM_NETWORK=""; SUM_SECURITY=""; SUM_SERVER=""; SUM_PORT=""
   SUM_SNI=""; SUM_NAME=""; SUM_CORE_FAMILY="modern"; SUM_LEGACY_REASON=""
   SUM_ALLOW_INSECURE="false"
   while IFS='=' read -r k v; do
     case "$k" in
+      PROTOCOL) SUM_PROTOCOL="$v" ;;
       NETWORK) SUM_NETWORK="$v" ;;
       SECURITY) SUM_SECURITY="$v" ;;
       SERVER) SUM_SERVER="$v" ;;
@@ -1213,7 +1284,7 @@ build_config_files() { # $1=ссылка $2=версия ядра $3=семей�
 
 apply_link() { # $1 = ссылка; $2 = restart|start|none (по умолчанию restart)
   local link="$1" action="${2:-restart}" core_ver core_fam bak_cfg bak_state
-  link_summary "$link" || die "не удалось разобрать ссылку vless://"
+  link_summary "$link" || die "не удалось разобрать ссылку vless:// или hy2://"
   core_fam="$SUM_CORE_FAMILY"
   if [ "$core_fam" = "legacy" ]; then
     warn "для этой ссылки нужны legacy-транспорты (${SUM_LEGACY_REASON})"
@@ -1637,7 +1708,7 @@ remove_desktop_file() { rm -f "$DESKTOP_FILE"; ok "ярлык приложени
 #-------------------------------------------------------------------------------
 print_help() {
   cat <<EOF
-${C_BLD}$APP $APP_VERSION${C_RST} — прозрачный туннель VLESS (Xray-core) для Ubuntu
+${C_BLD}$APP $APP_VERSION${C_RST} — прозрачный туннель VLESS/Hysteria2 (Xray-core) для Ubuntu
 
 ${C_BLD}Использование:${C_RST}
   $APP                     установка (если не установлено) или меню управления
@@ -1647,7 +1718,7 @@ ${C_BLD}Использование:${C_RST}
   $APP status [--json]     состояние туннеля
   $APP test                проверка соединения (HTTP, SOCKS, прозрачный TCP и UDP/QUIC)
   $APP logs [--lines N]    последние строки журнала
-  $APP set-link [--stdin]  сменить сервер (вставить новую ссылку vless://)
+  $APP set-link [--stdin]  сменить сервер (вставить новую ссылку vless:// или hy2://)
   $APP gui                 графическая кнопка (zenity)
   $APP update-core         переустановить/обновить ядро Xray
   $APP autostart on|off    включить/выключить автозапуск при загрузке
@@ -1657,7 +1728,7 @@ ${C_BLD}Использование:${C_RST}
   sudo $APP uninstall      удалить туннель
 
 ${C_BLD}Опции установки:${C_RST}
-  --link URL           ссылка vless:// (иначе будет запрошена)
+  --link URL           ссылка vless:// или hy2:// (иначе будет запрошена)
   --link-stdin         прочитать ссылку из stdin
   -y, --yes            отвечать «да» на все вопросы (неинтерактивно)
   --socks-port N       локальный SOCKS5-порт        (по умолчанию $DEF_SOCKS_PORT)
@@ -1705,16 +1776,17 @@ ask_link() {
   elif [ -t 0 ]; then
     {
       hr
-      log "${C_BLD}Вставьте ссылку на сервер VLESS${C_RST} (из панели, бота или клиента)."
-      log "Она начинается с ${C_BLD}vless://${C_RST} и содержит UUID, адрес и параметры."
+      log "${C_BLD}Вставьте ссылку на сервер VLESS или Hysteria2${C_RST} (из панели, бота или клиента)."
+      log "Она начинается с ${C_BLD}vless://${C_RST} или ${C_BLD}hy2://${C_RST} и содержит адрес и параметры."
       log "Например: vless://uuid@example.com:443?type=tcp&security=reality&pbk=...&sni=..."
+      log "       или hy2://пароль@example.com:443/?sni=example.com&alpn=h3#Hysteria2"
       printf 'вставьте ссылку > '
     } >&2
     local buf="" line="" n=0 _drain
     while [ "$n" -lt 40 ]; do
       IFS= read -r -t 30 line || break
       buf+="$line "
-      case "$line" in *vless://*) break ;; esac
+      case "$line" in *vless://*|*hy2://*|*hysteria2://*) break ;; esac
       n=$((n + 1))
     done
     # подчищаем остатки вставленного текста, чтобы их не выполнил shell
@@ -1729,7 +1801,8 @@ ask_link() {
 
 show_link_summary() {
   local link="$1"
-  link_summary "$link" || die "не удалось разобрать ссылку vless://"
+  link_summary "$link" || die "не удалось разобрать ссылку vless:// или hy2://"
+  [ "$SUM_PROTOCOL" = "hy2" ] && log "  Протокол:  ${C_BLD}Hysteria2${C_RST}"
   log "  Сервер:    ${C_BLD}${SUM_SERVER}:${SUM_PORT}${C_RST}"
   log "  Транспорт: ${SUM_NETWORK}   защита: ${SUM_SECURITY}${SUM_SNI:+ (sni=$SUM_SNI)}"
   [ -n "$SUM_NAME" ] && log "  Название:  $SUM_NAME"
@@ -1776,7 +1849,7 @@ cmd_install() {
   ok "каталоги: $PREFIX_DIR, $ETC_DIR, $LOG_DIR"
   check_ports_free || die "освободите порты или укажите другие (--socks-port/--http-port/--tproxy-port)"
 
-  step "4/8 ссылка на сервер VLESS"
+  step "4/8 ссылка на сервер VLESS/Hysteria2"
   local link; link=$(ask_link)
   show_link_summary "$link"
   # fwmark и таблица policy routing: берём из state или подбираем свободные,
@@ -2078,14 +2151,16 @@ print_status() {
     log "  Установка: sudo $APP install"
     return 0
   fi
-  local net sec srv port name fam core exclude_lan ipv6 socks http tproxy
+  local net sec srv port name fam core exclude_lan ipv6 socks http tproxy proto desc
+  proto=$(state_get protocol); proto="${proto:-vless}"
   net=$(state_get network); sec=$(state_get security); srv=$(state_get server)
   port=$(state_get server_port); name=$(state_get name); fam=$(state_get core_family)
   core=$(state_get core_version); exclude_lan=$(state_get exclude_lan)
   ipv6=$(state_get ipv6_mode); socks=$(state_get socks_port)
   http=$(state_get http_port); tproxy=$(state_get tproxy_port)
+  if [ "$proto" = "hy2" ]; then desc="hy2/$sec"; else desc="$proto/$net/$sec"; fi
   log "  Туннель:   $active     автозапуск: $enabled"
-  log "  Сервер:    ${C_BLD}${srv}:${port}${C_RST}  (vless/$net/$sec)${name:+  «$name»}"
+  log "  Сервер:    ${C_BLD}${srv}:${port}${C_RST}  ($desc)${name:+  «$name»}"
   log "  Ядро:      Xray $core ${fam:+($fam)}"
   log "  Прокси:    socks5 127.0.0.1:$socks | http 127.0.0.1:$http"
   log "  Прозрачно: TCP: да | UDP/QUIC: да | IPv6: $([ "$ipv6" = block ] && echo 'блокируется' || echo 'через туннель')"
@@ -2513,9 +2588,9 @@ else:
       "Сменить сервер"*)
         local link tmpf
         link=$(zenity --text-info --editable --width=700 --height=330 </dev/null 2>/dev/null \
-          --ok-label="Применить" --cancel-label="Назад" --title="Новый сервер: вставьте ссылку vless:// (можно вместе с текстом)") || continue
+          --ok-label="Применить" --cancel-label="Назад" --title="Новый сервер: вставьте ссылку vless:// или hy2:// (можно вместе с текстом)") || continue
         [ -n "$link" ] || continue
-        case "$link" in *vless://*) ;; *) gui_err "В ссылке нет vless:// — проверьте и попробуйте снова"; continue ;; esac
+        case "$link" in *vless://*|*hy2://*|*hysteria2://*) ;; *) gui_err "В ссылке нет vless:// или hy2:// — проверьте и попробуйте снова"; continue ;; esac
         tmpf=$(mktemp); printf '%s' "$link" > "$tmpf"
         gui_run "Меняю сервер и проверяю связь…" bash -c "sudo -n '$self' set-link --link-stdin < '$tmpf'"
         rm -f "$tmpf"
@@ -2571,7 +2646,7 @@ cmd_menu() {
     print_status
     hr
     log "  1) Включить / выключить туннель"
-    log "  2) ${C_BLD}Сменить сервер (вставить другую ссылку vless://)${C_RST}"
+    log "  2) ${C_BLD}Сменить сервер (вставить другую ссылку vless:// или hy2://)${C_RST}"
     log "  3) Проверить соединение"
     log "  4) Последние строки журнала"
     log "  5) Обновить ядро Xray"

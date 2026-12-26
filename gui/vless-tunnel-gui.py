@@ -202,7 +202,7 @@ class SetLinkDialog(Adw.Window):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10,
                        margin_top=14, margin_bottom=14, margin_start=14, margin_end=14)
         hint_text = (
-            "Вставьте vless://-ссылку — можно вместе с текстом (например, "
+            "Вставьте vless:// или hy2://-ссылку — можно вместе с текстом (например, "
             "целым сообщением от панели), ссылка будет найдена сама."
         )
         if mode == "install":
@@ -270,7 +270,7 @@ class VlessTunnelWindow(Adw.ApplicationWindow):
         onboarding.append(onb_icon)
         onboarding.append(Gtk.Label(label="Туннель ещё не настроен", css_classes=["title-2"]))
         onboarding.append(Gtk.Label(
-            label="Вставьте вашу ссылку vless://, чтобы поднять туннель. "
+            label="Вставьте вашу ссылку vless:// или hy2://, чтобы поднять туннель. "
                   "Потребуется один раз подтвердить пароль администратора.",
             wrap=True, justify=Gtk.Justification.CENTER, css_classes=["dim-label"],
             max_width_chars=34,
