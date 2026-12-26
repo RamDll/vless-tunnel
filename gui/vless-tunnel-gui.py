@@ -569,10 +569,17 @@ class VlessTunnelWindow(Adw.ApplicationWindow):
             try:
                 if active:
                     cmd = ["curl", "-s", "--max-time", "5",
-                           "--socks5-hostname", f"127.0.0.1:{socks_port}", "https://api.ipify.org"]
+                           "--socks5-hostname", f"127.0.0.1:{socks_port}",
+                           "https://1.1.1.1/cdn-cgi/trace"]
                 else:
-                    cmd = ["curl", "-s", "--max-time", "5", "https://api.ipify.org"]
-                ip = subprocess.run(cmd, capture_output=True, text=True, timeout=8).stdout.strip()
+                    cmd = ["curl", "-s", "--max-time", "5",
+                           "https://1.1.1.1/cdn-cgi/trace"]
+                out = subprocess.run(cmd, capture_output=True, text=True, timeout=8).stdout
+                ip = ""
+                for line in out.splitlines():
+                    if line.startswith("ip="):
+                        ip = line[3:].strip()
+                        break
             except Exception:  # noqa: BLE001
                 ip = ""
             GLib.idle_add(self._set_ip_label, ip, active)

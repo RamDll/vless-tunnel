@@ -2004,6 +2004,26 @@ cmd_set_link() {
   return 0
 }
 
+# Проверка выхода в интернет через туннель без api.ipify.org: многие
+# серверные конфиги (в т.ч. vpn-autoxray) блокируют сервисы определения IP
+# (geosite:category-ip-geo-detect), чтобы не светить адрес VPS. Берём IP из
+# Cloudflare trace по IP-адресу 1.1.1.1, а если недоступен — любой 2xx/3xx
+# ответ (generate_204), чтобы не объявлять рабочий туннель мёртвым.
+# Аргументы: опции транспорта для curl (--socks5-hostname хост:порт, -x URL и т.п.)
+probe_trace_ip() {
+  local out ip url code
+  out=$(curl -s --max-time 20 "$@" https://1.1.1.1/cdn-cgi/trace 2>/dev/null || true)
+  ip=$(printf '%s\n' "$out" | awk -F= '$1=="ip"{print $2; exit}')
+  if [ -n "$ip" ]; then printf '%s' "$ip"; return 0; fi
+  for url in https://www.gstatic.com/generate_204 https://cp.cloudflare.com/generate_204 https://example.com/; do
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$@" "$url" 2>/dev/null || true)
+    case "$code" in
+      2??|3??) printf 'HTTP %s' "$code"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
 tunnel_works() { # 0 — туннель отвечает, 1 — нет; результат в TUNNEL_EXIT_IP
   local socks http ip i
   socks=$(state_get socks_port 2>/dev/null); socks="${socks:-$DEF_SOCKS_PORT}"
@@ -2016,9 +2036,9 @@ tunnel_works() { # 0 — туннель отвечает, 1 — нет; резу
     svc_active || break
     sleep 0.5
   done
-  ip=$(curl -s --max-time 15 --socks5-hostname "127.0.0.1:$socks" https://api.ipify.org 2>/dev/null || true)
+  ip=$(probe_trace_ip --socks5-hostname "127.0.0.1:$socks" || true)
   if [ -z "$ip" ]; then
-    ip=$(curl -s --max-time 15 -x "http://127.0.0.1:$http" https://api.ipify.org 2>/dev/null || true)
+    ip=$(probe_trace_ip -x "http://127.0.0.1:$http" || true)
   fi
   [ -n "$ip" ] || return 1
   TUNNEL_EXIT_IP="$ip"
@@ -2188,14 +2208,14 @@ cmd_test() {
   if svc_active; then ok "служба активна"; else err "служба не запущена"; rc=1; fi
 
   local ip_socks="" ip_http="" ip_trans="" ip_dns=""
-  ip_socks=$(curl -s --max-time 20 --socks5-hostname "127.0.0.1:$socks" https://api.ipify.org 2>/dev/null || true)
+  ip_socks=$(probe_trace_ip --socks5-hostname "127.0.0.1:$socks" || true)
   [ -n "$ip_socks" ] && ok "SOCKS5 127.0.0.1:$socks → $ip_socks" || { err "SOCKS5 не работает"; rc=1; }
 
-  ip_http=$(curl -s --max-time 20 -x "http://127.0.0.1:$http" https://api.ipify.org 2>/dev/null || true)
+  ip_http=$(probe_trace_ip -x "http://127.0.0.1:$http" || true)
   [ -n "$ip_http" ] && ok "HTTP   127.0.0.1:$http → $ip_http" || { err "HTTP-прокси не работает"; rc=1; }
 
   if svc_active; then
-    ip_trans=$(curl -s --max-time 20 https://api.ipify.org 2>/dev/null || true)
+    ip_trans=$(probe_trace_ip || true)
     [ -n "$ip_trans" ] && ok "прозрачный TCP (без настроек прокси) → $ip_trans" || { err "прозрачный TCP не работает"; rc=1; }
 
     if python3 - <<'PY' 2>/dev/null
@@ -2221,7 +2241,8 @@ PY
     fi
   fi
 
-  if [ -n "$ip_socks" ] && [ -n "$ip_http" ] && [ "$ip_socks" != "$ip_http" ]; then
+  if [ -n "$ip_socks" ] && [ -n "$ip_http" ] && [ "$ip_socks" != "$ip_http" ] \
+     && ! printf '%s\n%s\n' "$ip_socks" "$ip_http" | grep -q '^HTTP '; then
     warn "SOCKS и HTTP показывают разные внешние IP — возможен рассинхрон"
   fi
   if [ -n "$ip_socks" ]; then
