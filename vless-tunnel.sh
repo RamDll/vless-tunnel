@@ -602,10 +602,23 @@ def build_config(p, o):
     user = {"id": p["uuid"], "encryption": p["encryption"] or "none"}
     if flow:
         user["flow"] = flow
+    if o.get("core_family") == "legacy":
+        # Xray 1.8.24 (legacy-транспорты) понимает только старую схему vnext.
+        vless_settings = {"vnext": [{"address": server, "port": p["port"], "users": [user]}]}
+    else:
+        # В современных Xray (26.x) vnext удалён: параметры сервера — плоско в settings.
+        vless_settings = {
+            "address": server,
+            "port": p["port"],
+            "id": p["uuid"],
+            "encryption": p["encryption"] or "none",
+        }
+        if flow:
+            vless_settings["flow"] = flow
     proxy_out = {
         "tag": "proxy",
         "protocol": "vless",
-        "settings": {"vnext": [{"address": server, "port": p["port"], "users": [user]}]},
+        "settings": vless_settings,
         "streamSettings": stream,
     }
     if o["mux"] and not flow:
